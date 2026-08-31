@@ -1,18 +1,22 @@
 use std::{
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use axum::{
+    body::Body,
     extract::{Extension, Path, Query, Request, State},
     http::{header::InvalidHeaderName, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
+use futures::{Stream, StreamExt};
 use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::{
     chat::ChatCompletionRequest,
@@ -45,8 +49,10 @@ use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
 use crate::{
+    admin,
     app_context::AppContext,
     config::RouterConfig,
+    control_plane,
     mesh::MeshAdapters,
     middleware::{self, AdmissionQueue, AuthConfig},
     observability::{
@@ -161,6 +167,38 @@ async fn generate(
         .await
 }
 
+/// Stream wrapper that releases per-model in-flight accounting exactly once
+/// when the stream terminates (clean EOF, upstream error, or client drop).
+struct EndTrackedStream<S> {
+    inner: S,
+    on_end: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl<S: Stream + Unpin> Stream for EndTrackedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.poll_next_unpin(cx) {
+            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+            Poll::Ready(None) => {
+                if let Some(f) = self.on_end.take() {
+                    f();
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for EndTrackedStream<S> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_end.take() {
+            f();
+        }
+    }
+}
+
 async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -169,13 +207,29 @@ async fn v1_chat_completions(
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
+    let is_stream = body.stream;
+    let cp = state.context.control_plane.clone();
+    cp.request_started(&model);
+    let response = cancel
         .guard(
             state
                 .router
                 .route_chat(Some(&headers), &tenant_meta, body, &model),
         )
-        .await
+        .await;
+    if is_stream {
+        let (parts, body) = response.into_parts();
+        let cp = cp.clone();
+        let model_owned = model.clone();
+        let stream = EndTrackedStream {
+            inner: body.into_data_stream(),
+            on_end: Some(Box::new(move || cp.request_finished(&model_owned))),
+        };
+        Response::from_parts(parts, Body::from_stream(stream))
+    } else {
+        cp.request_finished(&model);
+        response
+    }
 }
 
 async fn v1_completions(
@@ -915,6 +969,7 @@ pub fn build_app(
     ));
 
     let public_routes = Router::new()
+        .route("/admin/ui/lora", get(admin::lora_ui))
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
@@ -960,6 +1015,27 @@ pub fn build_app(
                 .delete(delete_worker),
         );
 
+    // Control plane routes (recursive router tree: models / units / register)
+    // Namespaced under /v1/control/ to avoid clashing with OpenAI-compatible
+    // /v1/* endpoints (e.g. /v1/models already serves the model list).
+    let control_plane_routes = Router::new()
+        .route(
+            "/v1/control/models",
+            get(control_plane::get_models).post(control_plane::deploy::deploy_model),
+        )
+        .route(
+            "/v1/control/models/{name}",
+            delete(control_plane::deploy::delete_model),
+        )
+        .route("/v1/control/units", get(control_plane::get_units))
+        .route(
+            "/v1/control/routing",
+            get(control_plane::get_routing).put(control_plane::put_routing),
+        )
+        .route("/v1/control/register", post(control_plane::register))
+        .route("/v1/control/healthz", get(control_plane::healthz))
+        .with_state(app_state.context.control_plane.clone());
+
     // Fallback (no control-plane auth) normally uses `admin_auth_config`.
     // If only tenant keys are configured (no shared `--api-key`), there's no
     // credential that should reach these routes — deny outright instead of
@@ -997,6 +1073,7 @@ pub fn build_app(
         .merge(public_routes)
         .merge(admin_routes)
         .merge(worker_routes)
+        .merge(control_plane_routes)
         .layer(axum::extract::DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
@@ -1111,6 +1188,47 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         )
         .await?,
     );
+
+    // Background metrics collector: periodically scrape engine /metrics to
+    // refresh the control-plane view (running_reqs pressure used by deploy's
+    // select_target_engine). Reuse the AppContext instance so data plane and
+    // control-plane handlers share one registry.
+    {
+        let cp = app_context.control_plane.clone();
+        control_plane::spawn_metrics_collector(
+            Arc::clone(&cp),
+            Arc::clone(&app_context.worker_registry),
+            5,
+        )
+        .await;
+    }
+
+    // Register the launched PD cluster as a control-plane child (LoRA deploy
+    // target). Without this, POST /v1/control/models has no deploy target and
+    // GET /v1/control/models returns an empty view. The child's decode engine
+    // /v1/models lists every loaded LoRA (source of truth for dynamic switching).
+    if let crate::config::types::RoutingMode::PrefillDecode {
+        prefill_urls,
+        decode_urls,
+        ..
+    } = &config.router_config.mode
+    {
+        if let Some(decode_url) = decode_urls.first() {
+            let unit = control_plane::ChildUnit {
+                id: "launch-pd".to_string(),
+                url: decode_url.clone(),
+                kind: "pd_cluster".to_string(),
+                prefill_url: prefill_urls.first().map(|(u, _)| u.clone()),
+                decode_url: Some(decode_url.clone()),
+                api_key: config.router_config.api_key.clone(),
+                models: Vec::new(),
+                capacity: 2,
+                ssh_hosts: Vec::new(),
+            };
+            app_context.control_plane.register_child(unit);
+            info!("Registered launched PD cluster as control-plane child (decode={decode_url})");
+        }
+    }
 
     // Register the CRDT namespaces and start the inbound sync adapters, then
     // start gossip. Order matters: see the note at the mesh build above.

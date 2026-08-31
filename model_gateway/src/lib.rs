@@ -1,5 +1,7 @@
 pub mod app_context;
+pub mod admin;
 pub mod config;
+pub mod control_plane;
 pub mod health;
 pub mod mesh;
 pub mod middleware;
