@@ -77,7 +77,8 @@ fn auth_header(unit: &ChildUnit, builder: reqwest::RequestBuilder) -> reqwest::R
 ///     dependency, no intermediate hop through this router).
 ///
 /// Returns the value to hand to `load_lora_adapter` (local dir or URL).
-async fn resolve_model_path(_name: &str, path: &str) -> Result<String, String> {
+    #[allow(dead_code)] // legacy passthrough: URL passes through, engine resolves
+    async fn resolve_model_path(_name: &str, path: &str) -> Result<String, String> {
     Ok(path.to_string())
 }
 
@@ -322,7 +323,7 @@ fn select_replacee(state: &ControlPlaneState, unit: &ChildUnit) -> Option<String
 async fn forward_to_subrouter(
     state: &ControlPlaneState,
     req: &DeployRequest,
-) -> Option<(axum::http::StatusCode, serde_json::Value)> {
+) -> Option<(StatusCode, serde_json::Value)> {
     let children = state.list_children();
     let mut routers: Vec<ChildUnit> = children
         .into_iter()
