@@ -45,8 +45,10 @@ use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
 use crate::{
+    admin,
     app_context::AppContext,
     config::RouterConfig,
+    control_plane,
     mesh::MeshAdapters,
     middleware::{self, AdmissionQueue, AuthConfig},
     observability::{
@@ -915,6 +917,7 @@ pub fn build_app(
     ));
 
     let public_routes = Router::new()
+        .route("/admin/ui/lora", get(admin::lora_ui))
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
@@ -960,6 +963,27 @@ pub fn build_app(
                 .delete(delete_worker),
         );
 
+    // Control plane routes (recursive router tree: models / units / register)
+    // Namespaced under /v1/control/ to avoid clashing with OpenAI-compatible
+    // /v1/* endpoints (e.g. /v1/models already serves the model list).
+    let control_plane_routes = Router::new()
+        .route(
+            "/v1/control/models",
+            get(control_plane::get_models).post(control_plane::deploy::deploy_model),
+        )
+        .route(
+            "/v1/control/models/{name}",
+            delete(control_plane::deploy::delete_model),
+        )
+        .route("/v1/control/units", get(control_plane::get_units))
+        .route(
+            "/v1/control/routing",
+            get(control_plane::get_routing).put(control_plane::put_routing),
+        )
+        .route("/v1/control/register", post(control_plane::register))
+        .route("/v1/control/healthz", get(control_plane::healthz))
+        .with_state(app_state.context.control_plane.clone());
+
     // Fallback (no control-plane auth) normally uses `admin_auth_config`.
     // If only tenant keys are configured (no shared `--api-key`), there's no
     // credential that should reach these routes — deny outright instead of
@@ -997,6 +1021,7 @@ pub fn build_app(
         .merge(public_routes)
         .merge(admin_routes)
         .merge(worker_routes)
+        .merge(control_plane_routes)
         .layer(axum::extract::DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,

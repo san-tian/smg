@@ -16,6 +16,7 @@ use tracing::debug;
 
 use crate::{
     config::RouterConfig,
+    control_plane::ControlPlaneState,
     middleware::TokenBucket,
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
@@ -86,6 +87,7 @@ pub struct AppContext {
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// STUN server for ICE candidate gathering. Defaults to `stun.l.google.com:19302`; `"none"` to disable.
     pub webrtc_stun_server: Option<String>,
+    pub control_plane: Arc<ControlPlaneState>,
 }
 
 impl std::fmt::Debug for AppContext {
@@ -119,6 +121,7 @@ pub struct AppContextBuilder {
     kv_event_monitor: Option<Arc<KvEventMonitor>>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
     webrtc_stun_server: Option<String>,
+    control_plane: Option<Arc<ControlPlaneState>>,
 }
 
 impl AppContext {
@@ -173,6 +176,7 @@ impl AppContextBuilder {
             kv_event_monitor: None,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
+            control_plane: None,
         }
     }
 
@@ -225,6 +229,11 @@ impl AppContextBuilder {
 
     pub fn tool_parser_factory(mut self, tool_parser_factory: Option<ToolParserFactory>) -> Self {
         self.tool_parser_factory = tool_parser_factory;
+        self
+    }
+
+    pub fn control_plane(mut self, control_plane: Arc<ControlPlaneState>) -> Self {
+        self.control_plane = Some(control_plane);
         self
     }
 
@@ -409,6 +418,7 @@ impl AppContextBuilder {
             realtime_registry: Arc::new(RealtimeRegistry::new()),
             webrtc_bind_addr: self.webrtc_bind_addr,
             webrtc_stun_server: self.webrtc_stun_server,
+            control_plane: self.control_plane.unwrap_or_else(ControlPlaneState::new),
         })
     }
 
