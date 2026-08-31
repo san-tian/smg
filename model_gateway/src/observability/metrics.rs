@@ -7,6 +7,42 @@ use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gau
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use once_cell::sync::Lazy;
 
+/// Result of an SLS batch flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlsBatchResult {
+    Success,
+    Error,
+}
+
+impl SlsBatchResult {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SlsBatchResult::Success => "success",
+            SlsBatchResult::Error => "error",
+        }
+    }
+}
+
+/// Reason an SLS log entry was dropped without being sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlsDropReason {
+    QueueFull,
+    WorkerStopped,
+    SendError,
+    ShutdownLimit,
+}
+
+impl SlsDropReason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SlsDropReason::QueueFull => "queue_full",
+            SlsDropReason::WorkerStopped => "worker_stopped",
+            SlsDropReason::SendError => "send_error",
+            SlsDropReason::ShutdownLimit => "shutdown_limit",
+        }
+    }
+}
+
 // Interned strings are never freed; only intern low-cardinality, server-controlled
 // labels (model IDs, worker URLs, normalized paths), never user-controlled input.
 
@@ -521,6 +557,24 @@ pub(crate) fn init_metrics() {
 
     // Layer 0: Tokio runtime self-observability (event-loop canary + sampler).
     super::runtime_metrics::describe();
+
+    // SLS direct-push logging metrics
+    describe_counter!(
+        "smg_sls_log_batches_total",
+        "SLS log batches completed by result"
+    );
+    describe_counter!(
+        "smg_sls_log_entries_sent_total",
+        "SLS log entries successfully sent"
+    );
+    describe_counter!(
+        "smg_sls_log_entries_dropped_total",
+        "SLS log entries dropped without retry, by reason"
+    );
+    describe_gauge!(
+        "smg_sls_log_queue_depth",
+        "Entries waiting in the bounded SLS log queue"
+    );
 
     // Initialize mesh metrics
     smg_mesh::init_mesh_metrics();
@@ -1897,6 +1951,30 @@ impl Metrics {
                 }
             }
         }
+    }
+
+    // ========================================================================
+    // SLS direct-push logging
+    // ========================================================================
+
+    /// Adjust the SLS log queue depth gauge by a relative delta.
+    pub fn adjust_sls_queue_depth(delta: i64) {
+        gauge!("smg_sls_log_queue_depth").increment(delta as f64);
+    }
+
+    /// Record an SLS batch flush result.
+    pub fn record_sls_batch(result: SlsBatchResult) {
+        counter!("smg_sls_log_batches_total", "result" => result.label()).increment(1);
+    }
+
+    /// Record SLS log entries successfully sent.
+    pub fn record_sls_entries_sent(count: u64) {
+        counter!("smg_sls_log_entries_sent_total").increment(count);
+    }
+
+    /// Record SLS log entries dropped without retry, by reason.
+    pub fn record_sls_drop(reason: SlsDropReason, count: u64) {
+        counter!("smg_sls_log_entries_dropped_total", "reason" => reason.label()).increment(count);
     }
 }
 

@@ -129,6 +129,10 @@ bitflags.workspace = true
 once_cell = "1.21.4"
 sha2 = "0.11"
 base64 = "0.23"
+# SLS direct-push logging (HMAC-SHA1 signing + content MD5)
+hmac = "0.12"
+md-5 = "0.10"
+sha1 = "0.10"
 image = { version = "0.25.10", default-features = false }
 tokio-tungstenite = { workspace = true }
 webpki-roots = { workspace = true }

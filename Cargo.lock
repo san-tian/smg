@@ -4127,6 +4127,16 @@ dependencies = [
 
 [[package]]
 name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
@@ -5554,7 +5564,7 @@ dependencies = [
  "bytes",
  "fallible-iterator",
  "hmac 0.13.0",
- "md-5",
+ "md-5 0.11.0",
  "memchr",
  "rand 0.10.2",
  "sha2 0.11.0",
@@ -7404,6 +7414,7 @@ dependencies = [
  "engine-zmq-client",
  "futures",
  "futures-util",
+ "hmac 0.12.1",
  "http",
  "http-body",
  "http-body-util",
@@ -7416,6 +7427,7 @@ dependencies = [
  "llm-multimodal",
  "llm-tokenizer",
  "lru",
+ "md-5 0.10.6",
  "memchr",
  "memmap2",
  "metrics",
@@ -7451,6 +7463,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "serial_test",
+ "sha1 0.10.7",
  "sha2 0.11.0",
  "smg",
  "smg-auth",

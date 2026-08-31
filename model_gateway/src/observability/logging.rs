@@ -13,9 +13,12 @@ use tracing_subscriber::{
 };
 
 use super::otel_trace::get_otel_layer;
+use super::sls_log_layer::{SlsLayerConfig, SlsLogLayer, SlsWorkerGuard};
 use crate::config::TraceConfig;
 
 const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+/// Service name reported in SLS log entries (matches the previous router).
+const SLS_SERVICE_NAME: &str = "sglang-router";
 
 /// All workspace crate names (hyphens → underscores to match tracing targets).
 /// When no explicit log targets are configured, these crates get the configured
@@ -66,6 +69,7 @@ impl Default for LoggingConfig {
 /// Guard that keeps the file appender thread alive.
 pub struct LogGuard {
     _file_guard: Option<WorkerGuard>,
+    _sls_guard: Option<SlsWorkerGuard>,
 }
 
 #[inline]
@@ -168,7 +172,10 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
                 {
                     eprintln!("Failed to create log directory: {e}");
                 }
-                return LogGuard { _file_guard: None };
+                return LogGuard {
+                    _file_guard: None,
+                    _sls_guard: None,
+                };
             }
         }
 
@@ -211,12 +218,48 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
         }
     }
 
+    // SLS direct-push logging is optional and env-driven. Missing credentials
+    // means disabled; partial credentials or a failed layer start degrade to
+    // stdout-only with a warning, matching the previous router's behavior.
+    let mut sls_guard: Option<SlsWorkerGuard> = None;
+    match SlsLayerConfig::from_env(SLS_SERVICE_NAME) {
+        Ok(Some(sls_config)) => match SlsLogLayer::new(sls_config) {
+            Ok((sls_layer, guard)) => {
+                layers.push(sls_layer.boxed());
+                sls_guard = Some(guard);
+            }
+            Err(error) => {
+                #[expect(clippy::print_stderr)]
+                {
+                    eprintln!("[sls-log-layer] initialization failed; using stdout only: {error}");
+                }
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            #[expect(clippy::print_stderr)]
+            {
+                eprintln!("[sls-log-layer] invalid configuration; using stdout only: {error}");
+            }
+        }
+    }
+
     let _ = tracing_subscriber::registry()
         .with(env_filter)
         .with(layers)
         .try_init();
 
+    if sls_guard.is_some() {
+        tracing::info!(
+            batch_size = 200,
+            queue_capacity = 10_000,
+            flush_interval_ms = 1_000,
+            "SLS direct-push logging enabled"
+        );
+    }
+
     LogGuard {
         _file_guard: file_guard,
+        _sls_guard: sls_guard,
     }
 }
